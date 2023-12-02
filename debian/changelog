@@ -1,3 +1,9 @@
+donut-shellcode (0.9.3+git20220530.e75bdcd-0parrot2) lory-updates; urgency=medium
+
+  * Fix control file.
+
+ -- Lorenzo "Palinuro" Faletra <palinuro@parrotsec.org>  Sat, 02 Dec 2023 01:51:26 +0100
+
 donut-shellcode (0.9.3+git20220530.e75bdcd-0parrot1) lory; urgency=medium
 
   * Rebuild for Parrot 6.0.

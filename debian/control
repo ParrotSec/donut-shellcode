@@ -2,7 +2,8 @@ Source: donut-shellcode
 Section: python
 Priority: optional
 Maintainer: Lorenzo "Palinuro" Faletra <palinuro@parrotsec.org>
-Uploaders: Lorenzo "Palinuro" Faletra <palinuro@parrotsec.org>Build-Depends: debhelper-compat (= 12), dh-python, python3-setuptools, python3-all-dev
+Uploaders: Lorenzo "Palinuro" Faletra <palinuro@parrotsec.org>
+Build-Depends: debhelper-compat (= 12), dh-python, python3-setuptools, python3-all-dev
 Standards-Version: 4.6.1
 Homepage: https://github.com/TheWover/donut
 Testsuite: autopkgtest-pkg-python
