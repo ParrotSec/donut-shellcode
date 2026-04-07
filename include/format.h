@@ -32,7 +32,10 @@
 #ifndef FORMAT_H
 #define FORMAT_H
 
-#include "donut.h"
+#include <stdint.h>
+#include <stdio.h>
+
+#include "hash.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,6 +47,7 @@ int py_template(void *pic, uint32_t pic_len, FILE* fd);
 int powershell_template(void *pic, uint32_t pic_len, FILE *fd);
 int csharp_template(void *pic, uint32_t pic_len, FILE *fd);
 int hex_template(void *pic, uint32_t pic_len, FILE *fd);
+int uuid_template(void *pic, uint32_t pic_len, FILE *fd);
 
 #ifdef __cplusplus
 }

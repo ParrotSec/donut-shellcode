@@ -1,3 +1,10 @@
+donut-shellcode (1.1-0parrot1) echo-updates; urgency=medium
+
+  * New upstream version 1.1
+  * Refresh patches
+
+ -- Maysec <maycon.cmoreira@protonmail.com>  Fri, 03 Apr 2026 18:50:46 +0000
+
 donut-shellcode (0.9.3+git20220530.e75bdcd-0parrot2) lory-updates; urgency=medium
 
   * Fix control file.

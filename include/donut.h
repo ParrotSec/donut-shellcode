@@ -46,7 +46,6 @@
 #include <inttypes.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <wchar.h>
 
 #if defined(_WIN32) || defined(_WIN64)
 #define WINDOWS
@@ -81,6 +80,7 @@
 
 #endif
 
+#include "errors.h"      // Donut errors
 #include "hash.h"        // api hashing
 #include "encrypt.h"     // symmetric encryption of instance+module
 #include "format.h"      // output format for loader
@@ -111,30 +111,6 @@ typedef struct _GUID {
 #define DONUT_KEY_LEN                    16
 #define DONUT_BLK_LEN                    16
 
-#define DONUT_ERROR_OK                   0
-#define DONUT_ERROR_FILE_NOT_FOUND       1
-#define DONUT_ERROR_FILE_EMPTY           2
-#define DONUT_ERROR_FILE_ACCESS          3
-#define DONUT_ERROR_FILE_INVALID         4
-#define DONUT_ERROR_NET_PARAMS           5
-#define DONUT_ERROR_NO_MEMORY            6
-#define DONUT_ERROR_INVALID_ARCH         7
-#define DONUT_ERROR_INVALID_URL          8
-#define DONUT_ERROR_URL_LENGTH           9
-#define DONUT_ERROR_INVALID_PARAMETER   10
-#define DONUT_ERROR_RANDOM              11
-#define DONUT_ERROR_DLL_FUNCTION        12
-#define DONUT_ERROR_ARCH_MISMATCH       13
-#define DONUT_ERROR_DLL_PARAM           14
-#define DONUT_ERROR_BYPASS_INVALID      15
-#define DONUT_ERROR_INVALID_FORMAT      16
-#define DONUT_ERROR_INVALID_ENGINE      17
-#define DONUT_ERROR_COMPRESSION         18
-#define DONUT_ERROR_INVALID_ENTROPY     19
-#define DONUT_ERROR_MIXED_ASSEMBLY      20
-#define DONUT_ERROR_HEADERS_INVALID     21
-#define DONUT_ERROR_DECOY_INVALID       22
-
 // target architecture
 #define DONUT_ARCH_ANY                  -1  // for vbs and js files
 #define DONUT_ARCH_X86                   1  // x86
@@ -158,6 +134,7 @@ typedef struct _GUID {
 #define DONUT_FORMAT_POWERSHELL          6
 #define DONUT_FORMAT_CSHARP              7
 #define DONUT_FORMAT_HEX                 8
+#define DONUT_FORMAT_UUID                9
 
 // compression engine
 #define DONUT_COMPRESS_NONE              1
@@ -173,16 +150,17 @@ typedef struct _GUID {
 // misc options
 #define DONUT_OPT_EXIT_THREAD            1  // after the main shellcode ends, return to the caller which eventually calls RtlExitUserThread
 #define DONUT_OPT_EXIT_PROCESS           2  // after the main shellcode ends, call RtlExitUserProcess to terminate host process
+#define DONUT_OPT_EXIT_BLOCK             3  // after the main shellcode ends, do not exit or cleanup and block indefinitely
 
 // instance type
 #define DONUT_INSTANCE_EMBED             1  // Module is embedded
 #define DONUT_INSTANCE_HTTP              2  // Module is downloaded from remote HTTP/HTTPS server
 #define DONUT_INSTANCE_DNS               3  // Module is downloaded from remote DNS server
 
-// AMSI/WLDP level
-#define DONUT_BYPASS_NONE                1  // Disables bypassing AMSI/WDLP
-#define DONUT_BYPASS_ABORT               2  // If bypassing AMSI/WLDP fails, the loader stops running
-#define DONUT_BYPASS_CONTINUE            3  // If bypassing AMSI/WLDP fails, the loader continues running
+// AMSI/WLDP/ETW level
+#define DONUT_BYPASS_NONE                1  // Disables bypassing AMSI/WDLP/ETW
+#define DONUT_BYPASS_ABORT               2  // If bypassing AMSI/WLDP/ETW fails, the loader stops running
+#define DONUT_BYPASS_CONTINUE            3  // If bypassing AMSI/WLDP/ETW fails, the loader continues running
 
 // Preserve PE headers options
 #define DONUT_HEADERS_OVERWRITE          1  // Overwrite PE headers
@@ -275,8 +253,8 @@ typedef struct _DONUT_INSTANCE {
     uint64_t    iv;                           // the 64-bit initial value for maru hash
 
     union {
-      uint64_t  hash[57];                     // holds up to 57 api hashes
-      void     *addr[57];                     // holds up to 57 api addresses
+      uint64_t  hash[64];                     // holds up to 64 api hashes
+      void     *addr[64];                     // holds up to 64 api addresses
       // include prototypes only if header included from loader.h
       #ifdef LOADER_H
       struct {
@@ -286,11 +264,15 @@ typedef struct _DONUT_INSTANCE {
         GetModuleHandleA_t               GetModuleHandleA;  
         VirtualAlloc_t                   VirtualAlloc;     
         VirtualFree_t                    VirtualFree;  
+        VirtualQuery_t                   VirtualQuery;
+        VirtualProtect_t                 VirtualProtect;
         Sleep_t                          Sleep;
         MultiByteToWideChar_t            MultiByteToWideChar;
         GetUserDefaultLCID_t             GetUserDefaultLCID;
+        WaitForSingleObject_t            WaitForSingleObject;
         CreateThread_t                   CreateThread;
         CreateFileA_t                    CreateFileA;
+        GetFileSizeEx_t                  GetFileSizeEx;
         GetThreadContext_t               GetThreadContext;
         GetCurrentThread_t               GetCurrentThread;
         GetCurrentProcess_t              GetCurrentProcess;
@@ -301,6 +283,7 @@ typedef struct _DONUT_INSTANCE {
         GetProcessHeap_t                 GetProcessHeap;
         HeapFree_t                       HeapFree;
         GetLastError_t                   GetLastError;
+        CloseHandle_t                    CloseHandle;
         
         // imports from shell32.dll
         CommandLineToArgvW_t             CommandLineToArgvW;
@@ -348,18 +331,20 @@ typedef struct _DONUT_INSTANCE {
         RtlGetCompressionWorkSpaceSize_t RtlGetCompressionWorkSpaceSize;
         RtlDecompressBuffer_t            RtlDecompressBuffer;
         NtContinue_t                     NtContinue;
-        AddVectoredExceptionHandler_t    AddVectoredExceptionHandler;
-        RemoveVectoredExceptionHandler_t RemoveVectoredExceptionHandler;
+        NtCreateSection_t                NtCreateSection;
+        NtMapViewOfSection_t             NtMapViewOfSection;
+        NtUnmapViewOfSection_t           NtUnmapViewOfSection;
+       // AddVectoredExceptionHandler_t    AddVectoredExceptionHandler;
+       // RemoveVectoredExceptionHandler_t RemoveVectoredExceptionHandler;
+       // RtlFreeUnicodeString_t         RtlFreeUnicodeString;
+       // RtlFreeString_t                RtlFreeString;
       };
       #endif
     } api;
-
-    // pointer to syscall table for syswhispers2
-    uint64_t    syscall_list;
     
-    int         exit_opt;                     // 1 to call RtlExitUserProcess and terminate the host process
+    int         exit_opt;                     // 1 to call RtlExitUserProcess and terminate the host process, 2 to never exit or cleanup and block
     int         entropy;                      // indicates entropy level
-    uint64_t    oep;                          // original entrypoint
+    uint32_t    oep;                          // original entrypoint
     
     // everything from here is encrypted
     int         api_cnt;                      // the 64-bit hashes of API required for instance to work
@@ -388,9 +373,9 @@ typedef struct _DONUT_INSTANCE {
     char        etwRet32[4];                  // "ret 14h" instruction for Etw
     
     char        wscript[8];                   // WScript
-    char        wscript_exe[14];              // wscript.exe
+    char        wscript_exe[12];              // wscript.exe
 
-    char        decoy[MAX_PATH * 2];          // path of decoy module
+    char        decoy[MAX_PATH * 2];            // path of decoy module
 
     GUID        xIID_IUnknown;
     GUID        xIID_IDispatch;
@@ -439,9 +424,9 @@ typedef struct _DONUT_CONFIG {
     int             compress;                 // engine to use when compressing file via RtlCompressBuffer
     int             entropy;                  // entropy/encryption level
     int             format;                   // output format for loader
-    int             exit_opt;                 // return to caller or invoke RtlExitUserProcess to terminate the host process
+    int             exit_opt;                 // return to caller, invoke RtlExitUserProcess to terminate the host process, or block indefinitely
     int             thread;                   // run entrypoint of unmanaged EXE as a thread. attempts to intercept calls to exit-related API
-    uint64_t        oep;                      // original entrypoint of target host file
+    uint32_t        oep;                      // original entrypoint of target host file
     
     // files in/out
     char            input[DONUT_MAX_NAME];    // name of input file to read and load in-memory
@@ -454,11 +439,11 @@ typedef struct _DONUT_CONFIG {
     char            method[DONUT_MAX_NAME];   // name of method or DLL function to invoke for .NET DLL and unmanaged DLL
     
     // command line for DLL/EXE
-    char            args[DONUT_MAX_NAME];     // command line to use for unmanaged DLL/EXE and .NET DLL/EXE
+    char            args[DONUT_MAX_NAME];    // command line to use for unmanaged DLL/EXE and .NET DLL/EXE
     int             unicode;                  // param is passed to DLL function without converting to unicode
 
     // module overloading stuff
-    char            decoy[2056];              // path of decoy module
+    char            decoy[2056];                  // path of decoy module
     
     // HTTP/DNS staging information
     char            server[DONUT_MAX_NAME];   // points to root path of where module will be stored on remote HTTP server or DNS server

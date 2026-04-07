@@ -39,7 +39,7 @@ static PyObject *Donut_Create(PyObject *self, PyObject *args, PyObject *keywds) 
     char *input = NULL;       // input file to execute in-memory
     
     int arch      = 0;     // target CPU architecture or mode
-    int bypass    = 0;     // AMSI/WDLP bypassing behavior
+    int bypass    = 0;     // AMSI/WDLP/ETW bypassing behavior
     int headers   = 0;     // Preserve PE headers behavior
     int compress  = 0;     // compress input file
     int entropy   = 0;     // whether to randomize API hashes and use encryption
@@ -67,7 +67,7 @@ static PyObject *Donut_Create(PyObject *self, PyObject *args, PyObject *keywds) 
       "file", "arch", "bypass", "headers", "compress", "entropy", 
       "format", "exit_opt", "thread", "oep", "output", 
       "runtime", "appdomain", "cls", "method", "params", 
-      "unicode", "server", "url", "modname", NULL};
+      "unicode", "decoy", "server", "url", "modname", NULL};
       
     if (!PyArg_ParseTupleAndKeywords(
       args, keywds, "s|iiiiiiiisssssssissss", kwlist, &input, &arch, 
@@ -86,7 +86,7 @@ static PyObject *Donut_Create(PyObject *self, PyObject *args, PyObject *keywds) 
     // default settings
     c.inst_type = DONUT_INSTANCE_EMBED;    // file is embedded
     c.arch      = DONUT_ARCH_X84;          // dual-mode (x86+amd64)
-    c.bypass    = DONUT_BYPASS_CONTINUE;   // continues loading even if disabling AMSI/WLDP fails
+    c.bypass    = DONUT_BYPASS_CONTINUE;   // continues loading even if disabling AMSI/WLDP/ETW fails
     c.headers   = DONUT_HEADERS_OVERWRITE;// overwrite PE header
     c.format    = DONUT_FORMAT_BINARY;     // default output format
     c.compress  = DONUT_COMPRESS_NONE;     // compression is disabled by default
@@ -170,7 +170,7 @@ static PyObject *Donut_Create(PyObject *self, PyObject *args, PyObject *keywds) 
     }
     // fork a new thread and execute address of original entry point
     if(oep != NULL) {
-      c.oep = strtoull(oep, NULL, 16);
+      c.oep = strtoul(oep, NULL, 16);
     }
     // pack/compress input file
     if(compress != 0) {
@@ -196,7 +196,15 @@ static PyObject *Donut_Create(PyObject *self, PyObject *args, PyObject *keywds) 
 static PyMethodDef Donut_FunctionsTable[] = {
     {
         "create", // name exposed to Python
-        Donut_Create, // C wrapper function
+        // Note that this struct member _must_ be of type PyCFunction,
+        // even if (as in this case) it is secretly of type
+        // PyCFunctionWithKeywords.  This is the reason for the cast;
+        // gcc errors out without it.
+        //
+        // This is all specified in the description of the ml_meth
+        // struct member in this piece of the Python documentation:
+        // https://docs.python.org/3.12/c-api/structures.html#c.PyMethodDef
+        (PyCFunction) Donut_Create, // C wrapper function
         METH_VARARGS|METH_KEYWORDS,
         "Calls DonutCreate to generate shellcode for a .NET assembly" // documentation
     }, 
