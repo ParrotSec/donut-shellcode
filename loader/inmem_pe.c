@@ -51,11 +51,12 @@ typedef WCHAR** (WINAPI *p_wcmdln_t)(VOID);
 
 BOOL SetCommandLineW(PDONUT_INSTANCE inst, PCWSTR NewCommandLine);
 BOOL IsExitAPI(PDONUT_INSTANCE inst, PCHAR name);
+BOOL CheckForILOnly(PIMAGE_NT_HEADERS nthost, ULONG_PTR host);
 
 // In-Memory execution of unmanaged DLL file. YMMV with EXE files requiring subsystem..
 VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
     PIMAGE_DOS_HEADER           dos, doshost;
-    PIMAGE_NT_HEADERS           nt, nthost;
+    PIMAGE_NT_HEADERS           nt, nthost, ntnew, origmod;
     PIMAGE_SECTION_HEADER       sh;
     PIMAGE_SECTION_HEADER       shcp = NULL;
     PIMAGE_THUNK_DATA           oft, ft;
@@ -84,6 +85,7 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
     DWORD                       i, cnt;
     HANDLE                      hThread;
     WCHAR                       buf[DONUT_MAX_NAME+1];
+    DWORD                       size_of_img;
     PVOID                       baseAddress;
     SIZE_T                      numBytes;
     DWORD                       newprot, oldprot;
@@ -92,14 +94,8 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
     LARGE_INTEGER               liSectionSize;
     PVOID                       cs = NULL;
     SIZE_T                      viewSize = 0;
-    PVOID                       ba;
-    SIZE_T                      rs;
-    CLIENT_ID                   cid;
     BOOL                        has_reloc;
-    PSYSCALL_LIST               syscall_list;
-  
-    syscall_list = (PSYSCALL_LIST)(ULONG_PTR)inst->syscall_list;
-
+    
     base = mod->data;
     dos  = (PIMAGE_DOS_HEADER)base;
     nt   = RVA2VA(PIMAGE_NT_HEADERS, base, dos->e_lfanew);
@@ -109,13 +105,18 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
     doshost = (PIMAGE_DOS_HEADER)host;
     nthost  = RVA2VA(PIMAGE_NT_HEADERS, host, doshost->e_lfanew);
     
-    if(nt->FileHeader.Machine != nthost->FileHeader.Machine) {
-      DPRINT("Host process %08lx and file %08lx are not compatible...cannot load.", 
-        nthost->FileHeader.Machine, nt->FileHeader.Machine);
-      return;
-    }
+    if (nt->FileHeader.Machine != nthost->FileHeader.Machine) {
+      // This is not always the case:
+      // If IL_ONLY PE32 is loaded on 64-bit Windows and we load a PE32+ exe/dll
+		  if ((nt->FileHeader.Machine == IMAGE_FILE_MACHINE_I386 && nthost->FileHeader.Machine == IMAGE_FILE_MACHINE_IA64)
+			  && !CheckForILOnly(nthost, (ULONG_PTR)host)) {
+			  DPRINT("Host process %08lx and file %08lx are not compatible...cannot load.",
+				nthost->FileHeader.Machine, nt->FileHeader.Machine);
+			  return;
+		  }
+	  }
     
-    DPRINT("Allocating %" PRIi32 " (0x%" PRIx32 ") bytes of RWX memory for file", 
+    DPRINT("Creating section of size %" PRIi32 " (0x%" PRIx32 ") bytes for file", 
       nt->OptionalHeader.SizeOfImage, nt->OptionalHeader.SizeOfImage);
     
     liSectionSize.QuadPart = nt->OptionalHeader.SizeOfImage;
@@ -130,79 +131,138 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
     }
 
     DPRINT("Creating section to store PE.");
+    DPRINT("Requesting section size: %d", nt->OptionalHeader.SizeOfImage);
     if (inst->decoy[0] == 0) {
-      status = NtCreateSection(&hSection, SECTION_ALL_ACCESS, NULL, &liSectionSize, PAGE_EXECUTE_READWRITE, SEC_COMMIT, NULL, syscall_list);
-      DPRINT("NTSTATUS: 0x%lx", status);
-      if(!NT_SUCCESS(status)) return;
-    }
-    else {
-      DPRINT("Decoy file path: %ls", inst->decoy);
+      status = inst->api.NtCreateSection(&hSection, SECTION_ALL_ACCESS, 0, &liSectionSize, PAGE_EXECUTE_READWRITE, SEC_COMMIT, NULL);
+      DPRINT("NTSTATUS: %d", status);
+      if(status != 0) return;
+    } else {
+      DPRINT("Decoy file path: %s", inst->decoy);
       // implement module overloading by creating a MEM_IMAGE section backed by the decoy file
-      HANDLE hDecoy;
-      OBJECT_ATTRIBUTES obj_attr;
-      IO_STATUS_BLOCK status_block;
-      UNICODE_STRING path;
-      inst->api.RtlInitUnicodeString(&path, (wchar_t*)inst->decoy);
-      // init the object attributes
-      InitializeObjectAttributes(
-          &obj_attr,
-          &path,
-          OBJ_CASE_INSENSITIVE,
-          NULL,
-          NULL
-      );
-      status = NtCreateFile(&hDecoy, GENERIC_READ, &obj_attr, &status_block, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE, NULL, 0, syscall_list);
-
-      if (!NT_SUCCESS(status) || hDecoy == INVALID_HANDLE_VALUE || hDecoy == 0) {
+      HANDLE hDecoy = inst->api.CreateFileA(inst->decoy, 
+        GENERIC_READ, 
+        FILE_SHARE_READ,
+        NULL,
+        OPEN_EXISTING,
+        0,
+        NULL);
+      DPRINT("File handle: %p", hDecoy);
+      
+      if (hDecoy == INVALID_HANDLE_VALUE || hDecoy == 0) {
         DPRINT("Error opening decoy file: %d", inst->api.GetLastError());
         return;
       }
-      DPRINT("File handle: %p", hDecoy);
-      
-      status = NtCreateSection(&hSection, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_IMAGE, hDecoy, syscall_list);
 
-      NtClose(hDecoy, syscall_list);
+      LARGE_INTEGER max = { 0 };
 
-      DPRINT("NTSTATUS: 0x%lx", status);
-      if(!NT_SUCCESS(status)) return;
+      // check if decoy file is too small and if so allow the section to be extra large
+      if (inst->api.GetFileSizeEx(hDecoy, &max) != 0) {
+
+        if (nt->OptionalHeader.SizeOfImage > max.u.LowPart) {
+          DPRINT("Decoy file is too small! It cannot be used.");
+
+          /*  I tried to have this create the section extra-large but NtCreateSection fails with STATUS_SECTION_TOO_BIG.
+              I tried specifying PAGE_READWRITE to bypass this, but that causes it to fail because you can't create an image-backed
+                shared memory section with those permissions.
+              
+              So I leave this note in case I or another figures out how to create the section 
+                extra-large when the decoy file is too small. 
+          
+          */
+          return;
+        }
+
+      } else {
+        DPRINT("Error getting size of decoy file: %d", inst->api.GetLastError());
+        return;
+      }      
+        
+      status = inst->api.NtCreateSection(&hSection, SECTION_ALL_ACCESS, 0, NULL, PAGE_READONLY, SEC_IMAGE, hDecoy);
+
+      inst->api.CloseHandle(hDecoy);
+
+      DPRINT("NTSTATUS: %d", status);
+      if(status != 0) return;
     }
     
     DPRINT("Mapping local view of section to store PE.");
-    status = NtMapViewOfSection(hSection, NtCurrentProcess(), &cs, 0, 0, NULL, &viewSize, ViewUnmap, 0, PAGE_READWRITE, syscall_list);
-    DPRINT("NTSTATUS: 0x%lx", status);
-    if(!NT_SUCCESS(status)) return;
+    status = inst->api.NtMapViewOfSection(hSection, inst->api.GetCurrentProcess(), &cs, 0, 0, 0, &viewSize, ViewUnmap, 0, PAGE_READWRITE);
+    DPRINT("View size: %lld", viewSize);
+
+    ntnew = RVA2VA(PIMAGE_NT_HEADERS, cs, dos->e_lfanew);
+
+    DPRINT("NTSTATUS: %d", status);
+    if(status != 0 && status != 0x40000003) return;
+
+    DPRINT("Mapped to address: %p", cs);
     
     if(cs == NULL) return;
+    
+    if (inst->decoy[0] != 0) 
+    {
+      // if module overloading, set everything to RW because they will start out otherwise
+      inst->api.VirtualProtect(cs, viewSize, PAGE_READWRITE, &oldprot);
 
-    //system("pause");
+      DPRINT("Making copy of decoy module's headers for later use.");
 
-    // if module overloading, set everything to RW because they will start out otherwise
-    if (inst->decoy[0] != 0) {
-      ba = cs;
-      rs = viewSize;
-      status = NtProtectVirtualMemory(NtCurrentProcess(), &ba, &rs, PAGE_READWRITE, &oldprot, syscall_list);
-      DPRINT("NTSTATUS: 0x%lx", status);
-      if(!NT_SUCCESS(status)) return;
+      origmod = inst->api.VirtualAlloc(NULL, nt->OptionalHeader.SizeOfHeaders, 
+        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+
+      Memcpy(origmod, cs, nt->OptionalHeader.SizeOfHeaders);
+
+      DPRINT("Wiping section view before mapping to it.");
+      Memset(cs, 0, viewSize);
     }
 
     DPRINT("Copying Headers");
+    DPRINT("nt->FileHeader.SizeOfOptionalHeader: %d", nt->FileHeader.SizeOfOptionalHeader);
+    DPRINT("nt->OptionalHeader.SizeOfHeaders: %d", nt->OptionalHeader.SizeOfHeaders);
+
+    DPRINT("Copying first section");
+    DPRINT("Copying %d bytes", nt->OptionalHeader.SizeOfHeaders);
     Memcpy(cs, base, nt->OptionalHeader.SizeOfHeaders);
-    
-    DPRINT("Copying each section to memory %p", cs);
-    sh = IMAGE_FIRST_SECTION(nt);
+
+    DPRINT("DOS Signature (Magic): %08lx, %p", ((PIMAGE_DOS_HEADER)cs)->e_magic, &(((PIMAGE_DOS_HEADER)cs)->e_magic));
+    DPRINT("NT Signature: %lx, %p", ntnew->Signature, &(ntnew->Signature));
+
+    DPRINT("Updating ImageBase to final base address");
+    ntnew->OptionalHeader.ImageBase = (ULONGLONG)cs;
+    DPRINT("Updated ImageBase: %lluX", ntnew->OptionalHeader.ImageBase);
+
+    DPRINT("Copying each section to memory: %p", cs);
+    sh = IMAGE_FIRST_SECTION(ntnew);
       
-    for(i=0; i<nt->FileHeader.NumberOfSections; i++) {
-      Memcpy((PBYTE)cs + sh[i].VirtualAddress,
-          (PBYTE)base + sh[i].PointerToRawData,
+    for(i=0; i<ntnew->FileHeader.NumberOfSections; i++) {
+      PBYTE dest = (PBYTE)cs + sh[i].VirtualAddress;
+      PBYTE source = (PBYTE)base + sh[i].PointerToRawData;
+
+      if (sh[i].SizeOfRawData == 0)
+        DPRINT("Section is empty of data, but may contain uninitialized data.");
+      
+      // Copy the section data
+      Memcpy(dest,
+          source,
           sh[i].SizeOfRawData);
+      
+      // Update the actual address of the section
+      sh[i].Misc.PhysicalAddress = (DWORD)*dest;
+
+      DPRINT("Copied section name: %s", sh[i].Name);
+      DPRINT("Copied section source offset: 0x%X", sh[i].VirtualAddress);
+      DPRINT("Copied section dest offset: 0x%X", sh[i].PointerToRawData);
+      DPRINT("Copied section absolute address: 0x%lX", sh[i].Misc.PhysicalAddress);
+      DPRINT("Copied section size: 0x%lX", sh[i].SizeOfRawData);
     }
     
+    DPRINT("Sections copied.");
+
     ofs  = (PBYTE)cs - nt->OptionalHeader.ImageBase;
+    DPRINT("Image Relocation Offset: 0x%p", ofs);
 
     if (has_reloc && ofs != 0) {
       DPRINT("Applying Relocations");
       
-      rva  = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
+      rva  = ntnew->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
       ibr = RVA2VA(PIMAGE_BASE_RELOCATION, cs, rva);
       
       while ((PBYTE)ibr < ((PBYTE)cs + rva + size) && ibr->SizeOfBlock != 0) {
@@ -210,7 +270,7 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
   
         while ((PBYTE)list != (PBYTE)ibr + ibr->SizeOfBlock) {
           // check that the RVA is within the boundaries of the PE
-          if (ibr->VirtualAddress + list->offset < nt->OptionalHeader.SizeOfImage) {
+          if (ibr->VirtualAddress + list->offset < ntnew->OptionalHeader.SizeOfImage) {
             PULONG_PTR address = (PULONG_PTR)((PBYTE)cs + ibr->VirtualAddress + list->offset);
             if (list->type == IMAGE_REL_BASED_DIR64) {
               *address += (ULONG_PTR)ofs;
@@ -231,7 +291,7 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
       }
     }
     
-    rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    rva = ntnew->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
     
     if(rva != 0) {
       DPRINT("Processing the Import Table");
@@ -275,7 +335,7 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
       }
     }
     
-    rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress;
+    rva = ntnew->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress;
     
     if(rva != 0) {
       DPRINT("Processing Delayed Import Table");
@@ -311,16 +371,14 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
       }
     }
       
-    Start = RVA2VA(Start_t, cs, nt->OptionalHeader.AddressOfEntryPoint);
+    size_of_img = ntnew->OptionalHeader.SizeOfImage;
+    Start = RVA2VA(Start_t, cs, ntnew->OptionalHeader.AddressOfEntryPoint);
 
     // copy relevant headers before they are wiped
     ntc = *nt;
 
-    shcp = NULL;
-    rs = ntc.FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
-    status = NtAllocateVirtualMemory(NtCurrentProcess(), (PVOID)&shcp, 0, &rs, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, syscall_list);
-    DPRINT("NTSTATUS: 0x%lx", status);
-    if (!NT_SUCCESS(status)) return;
+    shcp = inst->api.VirtualAlloc(NULL, ntc.FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER), 
+      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 
     Memcpy(shcp, sh, ntc.FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER));
 
@@ -335,33 +393,40 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
       }
       else {
         DPRINT("Overwriting PE headers with the decoy module's.");
-        Memcpy(base, cs, nt->OptionalHeader.SizeOfHeaders);
+
+        if (origmod != NULL)
+          Memcpy(cs, origmod, nt->OptionalHeader.SizeOfHeaders);
+        else
+          DPRINT("Could not locate decoy PE headers.");
       }
     }
 
     if (inst->decoy[0] == 0) {
-      DPRINT("Ummapping temporary local view of section to persist changes.");
-      status = NtUnmapViewOfSection(NtCurrentProcess(), cs, syscall_list);
-      DPRINT("NTSTATUS: 0x%lx", status);
-      if(!NT_SUCCESS(status)) return;
+      DPRINT("Unmapping temporary local view of section to persist changes.");
+      status = inst->api.NtUnmapViewOfSection(inst->api.GetCurrentProcess(), cs);
+      DPRINT("NTSTATUS: %d", status);
+      if(status != 0) return;
 
       // if no reloc information is present, make sure we use the preferred address
-      if (has_reloc)
+      if (has_reloc) {
+        DPRINT("No relocation information present, so using preferred address...");
         cs = NULL;
+      }
       viewSize = 0;
 
       DPRINT("Mapping writecopy local view of section to execute PE.");
-      status = NtMapViewOfSection(hSection, NtCurrentProcess(), &cs, 0, 0, NULL, &viewSize, ViewUnmap, 0, PAGE_EXECUTE_WRITECOPY, syscall_list);
-      DPRINT("NTSTATUS: 0x%lx", status);
-      if(!NT_SUCCESS(status)) return;
+      status = inst->api.NtMapViewOfSection(hSection, inst->api.GetCurrentProcess(), &cs, 0, 0, 0, &viewSize, ViewUnmap, 0, PAGE_EXECUTE_WRITECOPY);
+      DPRINT("View size: %lld", viewSize);
+      DPRINT("NTSTATUS: %d", status);
+      if(status != 0) return;
+
+      DPRINT("Mapped to address: %p", cs);
     }
 
     // start everything out as WC
     // this is because some sections are padded and you can end up with extra RWX memory if you don't pre-mark the padding as WC
     DPRINT("Pre-marking module as WC to avoid padding between PE sections staying RWX.")
-    status = NtProtectVirtualMemory(NtCurrentProcess(), &cs, &viewSize, PAGE_WRITECOPY, &oldprot, syscall_list);
-    DPRINT("NTSTATUS: 0x%lx", status);
-    if(!NT_SUCCESS(status)) return;
+    inst->api.VirtualProtect(cs, viewSize, PAGE_WRITECOPY, &oldprot);
 
     DPRINT("Setting permissions for each PE section");
     // done with binary manipulation, mark section permissions appropriately
@@ -371,31 +436,24 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
       BOOL isWrite = (shcp[i].Characteristics & IMAGE_SCN_MEM_WRITE) ? TRUE : FALSE;
       BOOL isExecute = (shcp[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) ? TRUE : FALSE;
 
-      if (isWrite && isExecute)
-        newprot = PAGE_EXECUTE_WRITECOPY;
-      else if (isRead && isExecute)
-        newprot = PAGE_EXECUTE_READ;
-      else if (isRead && isWrite && !isExecute)
+      if (isWrite & isExecute)
+        continue; // do nothing, already WCX
+      else if (isRead & isExecute)
+          newprot = PAGE_EXECUTE_READ;
+      else if (isRead & isWrite & !isExecute)
       {
         if (inst->decoy[0] == 0)
           newprot = PAGE_WRITECOPY; // must use WC because RW is incompatible with permissions of initial view (WCX)
         else
           newprot = PAGE_READWRITE;
       }
-      else if (!isRead && !isWrite && isExecute)
-        newprot = PAGE_EXECUTE;
-      else if (isRead && !isWrite && !isExecute)
-        newprot = PAGE_READONLY;
-      else if (!isRead && !isWrite && !isExecute)
-        newprot = PAGE_NOACCESS;
-      else if (!isRead && isWrite && !isExecute)
-        newprot = PAGE_WRITECOPY;
-
-      if (shcp[i].Characteristics & IMAGE_SCN_MEM_NOT_CACHED) {
-        newprot |= PAGE_NOCACHE;
-      }
+      else if (!isRead & !isWrite & isExecute)
+          newprot = PAGE_EXECUTE;
+      else if (isRead & !isWrite & !isExecute)
+          newprot = PAGE_READONLY;
 
       baseAddress = (PBYTE)cs + shcp[i].VirtualAddress;
+
       if (i < (ntc.FileHeader.NumberOfSections - 1))
         numBytes = ((PBYTE)cs + shcp[i+1].VirtualAddress) - ((PBYTE)cs + shcp[i].VirtualAddress);
       else
@@ -403,35 +461,27 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
 
       oldprot = 0;
 
+      DPRINT("Section name: %s", shcp[i].Name);
       DPRINT("Section offset: 0x%X", shcp[i].VirtualAddress);
       DPRINT("Section absolute address: 0x%p", baseAddress);
-      DPRINT("Section size: 0x%lX", numBytes);
+      DPRINT("Section size: 0x%llX", numBytes);
       DPRINT("Section protections: 0x%X", newprot);
       
-      status = NtProtectVirtualMemory(NtCurrentProcess(), &baseAddress, &numBytes, newprot, &oldprot, syscall_list);
-      DPRINT("NTSTATUS: 0x%lx", status);
-      if (!NT_SUCCESS(status)) return;
+      if (!(inst->api.VirtualProtect(baseAddress, numBytes, newprot, &oldprot)))
+        DPRINT("VirtualProtect failed: %d", inst->api.GetLastError());
     }
 
     // declare variables and set permissions of module header
     DPRINT("Setting permissions of module headers to READONLY (%d bytes)", ntc.OptionalHeader.BaseOfCode);
     oldprot = 0;
-    numBytes = ntc.OptionalHeader.BaseOfCode;
-    status = NtProtectVirtualMemory(NtCurrentProcess(), &cs, &numBytes, PAGE_READONLY, &oldprot, syscall_list);
-    DPRINT("NTSTATUS: 0x%lx", status);
-    if (!NT_SUCCESS(status)) return;
 
-    DPRINT("Flushing instructionCache");
-    status = NtFlushInstructionCache(NtCurrentProcess(), NULL, 0, syscall_list);
-    DPRINT("NTSTATUS: 0x%lx", status);
-    if (!NT_SUCCESS(status)) return;
+    inst->api.VirtualProtect(cs, ntc.OptionalHeader.BaseOfCode, PAGE_READONLY, &oldprot);
 
     /** 
       Execute TLS callbacks. These are only called when the process starts, not when a thread begins, ends
       or when the process ends. TLS is not fully supported.
     */
-    rva = ntc.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
-
+    rva = ntnew->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
     if(rva != 0) {
       DPRINT("Processing TLS directory");
       
@@ -446,18 +496,17 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
       if(callbacks) {
         while(*callbacks != NULL) {
           // call function
-          DPRINT("Calling 0x%p", *callbacks);
+          DPRINT("Calling %p", *callbacks);
           (*callbacks)((LPVOID)cs, DLL_PROCESS_ATTACH, NULL);
           callbacks++;
         }
       }
     }
 
-    //system("pause");
-
     if(mod->type == DONUT_MODULE_DLL) {
-      DPRINT("Executing entrypoint of DLL\n\n");
       DllMain = RVA2VA(DllMain_t, cs, ntc.OptionalHeader.AddressOfEntryPoint);
+      DPRINT("Executing entrypoint of DLL: %p", (PVOID)DllMain);
+      DPRINT("HINSTANCE: %p\n\n", (PVOID)cs);
       DllMain(cs, DLL_PROCESS_ATTACH, NULL);
       
       // call exported api?
@@ -524,36 +573,46 @@ VOID RunPE(PDONUT_INSTANCE inst, PDONUT_MODULE mod) {
         // Since we replaced exit-related API with RtlExitUserThread in IAT, once an exit-related API is called, the
         // thread will simply terminate and return back here. Of course, this doesn't work
         // if the exit-related API is resolved dynamically.
-        DPRINT("Creating thread for entrypoint of EXE : %p", (PVOID)Start);
-        status = NtCreateThreadEx(&hThread, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(), (LPTHREAD_START_ROUTINE)Start, NULL, 0, 0, 0, 0, NULL, syscall_list);
+        DPRINT("Creating thread for entrypoint of EXE : %p\n\n", (PVOID)Start);
+        hThread = inst->api.CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)Start, NULL, 0, NULL);
         
-        if(NT_SUCCESS(status)) {
+        if(hThread != NULL) {
           // wait for thread to terminate
-          status = NtWaitForSingleObject(hThread, FALSE, NULL, syscall_list);
-          DPRINT("NTSTATUS: 0x%lx", status);
-          if (!NT_SUCCESS(status)) return;
+          inst->api.WaitForSingleObject(hThread, INFINITE);
           DPRINT("Process terminated");
         }
       } else {
         // if ExitProces is called, this will terminate the host process.
-        DPRINT("Executing entrypoint");
+        DPRINT("Executing entrypoint: %p\n\n", (PVOID)Start);
         Start(NtCurrentTeb()->ProcessEnvironmentBlock);
       }
     }
+
+    // if user specified to block instead of exit, then block infinitely before cleanup
+    // TODO: Don't busy wait as this can use up CPU resources (a lot)
+    if (inst->exit_opt == DONUT_OPT_EXIT_BLOCK) {
+      DPRINT("Execution complete. Blocking indefintely.");
+
+      inst->api.Sleep(INFINITE);
+    }
+
 pe_cleanup:
     // if memory allocated
     if(cs != NULL) {
       // release
       DPRINT("Releasing memory");
-      rs = 0;
-      status = NtFreeVirtualMemory(NtCurrentProcess(), (PVOID)&shcp, &rs, MEM_RELEASE, syscall_list);
-      DPRINT("NTSTATUS: 0x%lx", status);
-      if (!NT_SUCCESS(status)) return;
-      status = NtUnmapViewOfSection(NtCurrentProcess(), cs, syscall_list);
-      DPRINT("NTSTATUS: 0x%lx", status);
-      if (!NT_SUCCESS(status)) return;
-      NtClose(hSection, syscall_list);
+
+      inst->api.VirtualFree(shcp, ntc.FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER), MEM_RELEASE | MEM_DECOMMIT);
+
+      if (origmod != NULL)
+        inst->api.VirtualFree(origmod, ntc.OptionalHeader.SizeOfHeaders, MEM_RELEASE | MEM_DECOMMIT);
+      
+      inst->api.NtUnmapViewOfSection(inst->api.GetCurrentProcess(), cs);
+      inst->api.CloseHandle(hSection);
     }
+
+    DPRINT("Wiping payload from Donut module in memory.");
+    Memset(base, 0, mod->len);
 }
 
 // check each exit-related api with name provided
@@ -584,20 +643,39 @@ BOOL IsExitAPI(PDONUT_INSTANCE inst, PCHAR name) {
 BOOL IsHeapPtr(PDONUT_INSTANCE inst, LPVOID ptr) {
     MEMORY_BASIC_INFORMATION mbi;
     DWORD                    res;
-    NTSTATUS                 status;
-    PSYSCALL_LIST            syscall_list;
-  
-    syscall_list = (PSYSCALL_LIST)(ULONG_PTR)inst->syscall_list;
     
     if(ptr == NULL) return FALSE;
     
     // query the pointer
-    status = NtQueryVirtualMemory(NtCurrentProcess(), ptr, MemoryBasicInformation, &mbi, sizeof(mbi), NULL, syscall_list);
-    if (!NT_SUCCESS(status)) return FALSE;
+    res = inst->api.VirtualQuery(ptr, &mbi, sizeof(mbi));
+    if(res != sizeof(mbi)) return FALSE;
 
     return ((mbi.State   == MEM_COMMIT    ) &&
             (mbi.Type    == MEM_PRIVATE   ) && 
             (mbi.Protect == PAGE_READWRITE));
+}
+
+BOOL CheckForILOnly(PIMAGE_NT_HEADERS nthost, ULONG_PTR host)
+{
+	PIMAGE_DATA_DIRECTORY		net_data_dir;
+	PBYTE						cor20_hdr;
+	DWORD						cor20_flags;
+
+	net_data_dir = &nthost->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR];
+
+	if (net_data_dir->Size && net_data_dir->VirtualAddress) {
+
+		cor20_hdr = (PBYTE)(host + net_data_dir->VirtualAddress);
+		cor20_flags = *(PDWORD)((ULONG_PTR)cor20_hdr + 0x10);
+
+		if (cor20_flags & 0x1 /* IL_ONLY */) {
+			if ((cor20_flags & 0x2) /* ! 32_BIT_REQUIRED */ == 0) {
+				return TRUE;
+			}
+		}
+	}
+
+	return FALSE;
 }
 
 // Set the command line for host process.
