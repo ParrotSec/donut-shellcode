@@ -31,6 +31,23 @@
 
 #include "format.h"
 
+#include <stdlib.h>
+#include <inttypes.h>
+
+#include "errors.h"
+
+// Add DPRINT macro from donut.h since it is needed but all of donut.h cannot be included
+#if defined(DEBUG)
+ #define DPRINT(...) { \
+   fprintf(stderr, "DEBUG: %s:%d:%s(): ", __FILE__, __LINE__, __FUNCTION__); \
+   fprintf(stderr, __VA_ARGS__); \
+   fprintf(stderr, "\n"); \
+ }
+#else
+ #define DPRINT(...) // Don't do anything in release builds
+#endif
+
+
 /**
   Encoding: base64
   Author  : Odzhan
@@ -226,3 +243,30 @@ int hex_template(void * pic, uint32_t pic_len, FILE* fd){
     return DONUT_ERROR_OK;
 }
 
+static int uuid_null[16] = { 0 };
+
+int uuid_template(void * pic, uint32_t pic_len, FILE* fd){
+    uint32_t rem;
+    uint32_t j;
+    uint32_t base;
+    uint8_t *p = (uint8_t*)pic;
+    uint32_t len = pic_len;
+
+    //Ensure there are enough bytes
+    rem = len % 16;
+    if(rem != 0){
+        pic = realloc(pic, len+rem);
+        memcpy(p + len, uuid_null, rem);
+        len+=rem;
+    }
+
+    for(j=0; j < len/16; j++){
+        base = j*16;
+        fprintf(fd, "%02x%02x%02x%02x-", p[base+3], p[base+2], p[base+1], p[base]);
+        fprintf(fd, "%02x%02x-", p[base+5], p[base+4]);
+        fprintf(fd, "%02x%02x-", p[base+7], p[base+6]);
+        fprintf(fd, "%02x%02x-", p[base+8], p[base+9]);
+        fprintf(fd, "%02x%02x%02x%02x%02x%02x\n", p[base+10], p[base+11], p[base+12], p[base+13], p[base+14], p[base+15]);
+    }
+    return DONUT_ERROR_OK;
+}
